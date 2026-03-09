@@ -221,34 +221,6 @@ diabetes-ml-project
 
 ---
 
-# How to Run the Project
-
-1. Clone the repository
-
-```
-git clone https://github.com/yourusername/diabetes-ml-project.git
-```
-
-2. Open the project in RStudio
-
-3. Run the main pipeline script:
-
-```r
-source("run_pipeline.R")
-```
-
-This will:
-
-* load the dataset
-* run EDA
-* train models
-* perform hyperparameter tuning
-* evaluate performance
-* generate SHAP explanations
-* produce a final report
-
----
-
 # Key Results
 
 The **XGBoost model** achieved the strongest predictive performance.

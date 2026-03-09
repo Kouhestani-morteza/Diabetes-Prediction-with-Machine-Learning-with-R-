@@ -1,0 +1,452 @@
+##############################################
+# DIABETES ML PROJECT — TUNED, EVALUATED, REPORTED
+# Author: Morteza Kouhestani
+# What this script does:
+#  - Clean preprocessing
+#  - v-fold CV + tune_grid() for 2 models
+#  - Best model selection by macro-weighted ROC AUC
+#  - Confusion matrices for tuned models
+#  - SHAP importance for XGBoost
+#  - Final combined HTML report via rmarkdown
+##############################################
+
+# ---- 0. Required Packages ----
+# Define all required packages for data manipulation, visualization,
+# machine learning models, preprocessing, evaluation, and reporting.
+
+packages <- c(
+  "tidyverse", "data.table", "janitor", "skimr",
+  "GGally", "naniar", "corrplot", "ggplot2",
+  "caret", "recipes", "themis", "tidymodels",
+  "ranger", "xgboost", "glmnet", "nnet",
+  "vip", "rmarkdown"
+)
+
+# Automatically install any missing packages
+installed <- rownames(installed.packages())
+for (p in packages) {
+  if (!(p %in% installed)) install.packages(p, dependencies = TRUE)
+}
+
+# Load all required libraries
+library(tidyverse)
+library(data.table)
+library(janitor)
+library(GGally)
+library(ggplot2)
+library(naniar)
+library(corrplot)
+library(skimr)
+library(caret)
+library(recipes)
+library(themis)
+library(tidymodels)
+library(ranger)
+library(xgboost)
+library(glmnet)
+library(vip)
+library(rmarkdown)
+
+# Ensure tidymodels functions take priority over similarly named functions
+tidymodels_prefer()
+
+# Set seed for reproducibility
+set.seed(123)
+
+# ---- 1. Paths & Output Folder ----
+# Define data file location and output folder for saving results and plots
+DATA_PATH <- "Data Path.csv"
+OUT_DIR   <- "outputs"
+
+# Create output directory if it does not exist
+if (!dir.exists(OUT_DIR)) dir.create(OUT_DIR, recursive = TRUE)
+
+# ---- 2. Load & Inspect Data ----
+# Load dataset using fast fread(), clean column names, and convert to tibble
+df <- fread(DATA_PATH) |>
+  clean_names() |> 
+  as_tibble()
+
+# Quick overview of dataset structure
+glimpse(df)
+
+# Basic summary statistics
+summary(df)
+
+# ---- 3. EDA (save plots to outputs/) ----
+# Exploratory Data Analysis section: visualize missing data,
+# class distribution, variable distributions, correlations, and pairwise relationships.
+
+# Missingness
+# Count missing values in each column and save summary
+miss_tbl <- df |> summarise(across(everything(), ~ sum(is.na(.))))
+write_csv(miss_tbl, file.path(OUT_DIR, "missing_values_summary.csv"))
+
+# Visualize missing values per variable
+p_miss <- gg_miss_var(df) + ggtitle("Missingness by Variable")
+ggsave(file.path(OUT_DIR, "eda_missingness.png"), p_miss, width = 7, height = 4, dpi = 150)
+
+# Class distribution
+# Show frequency and percentage of each diabetes class
+p_class <- df |>
+  count(diabetes_012) |>
+  mutate(percent = round(100 * n / sum(n), 2)) |>
+  ggplot(aes(x = factor(diabetes_012), y = n, label = paste0(percent, "%"))) +
+  geom_col(fill = "#4E79A7") +
+  geom_text(vjust = -0.5) +
+  labs(title = "Diabetes Class Distribution (0=No, 1=Pre, 2=Yes)", x = "Diabetes_012", y = "Count") +
+  theme_minimal()
+
+ggsave(file.path(OUT_DIR, "eda_class_distribution.png"), p_class, width = 7, height = 4, dpi = 150)
+
+# BMI distribution
+# Histogram showing BMI distribution across all participants
+p_bmi <- df |>
+  ggplot(aes(bmi)) +
+  geom_histogram(bins = 45, fill = "#59A14F") +
+  labs(title = "BMI Distribution", x = "BMI", y = "Count") +
+  theme_minimal()
+
+ggsave(file.path(OUT_DIR, "eda_bmi_hist.png"), p_bmi, width = 7, height = 4, dpi = 150)
+
+# Age distribution
+# Histogram showing distribution of coded age groups
+p_age <- df |>
+  ggplot(aes(age)) +
+  geom_histogram(bins = 40, fill = "#F28E2B") +
+  labs(title = "Age Category Distribution", x = "Age (coded groups)", y = "Count") +
+  theme_minimal()
+
+ggsave(file.path(OUT_DIR, "eda_age_hist.png"), p_age, width = 7, height = 4, dpi = 150)
+
+# BMI vs Diabetes
+# Boxplot showing BMI differences across diabetes classes
+p_bmi_box <- df |>
+  ggplot(aes(factor(diabetes_012), bmi)) +
+  geom_boxplot(fill = "#E15759") +
+  labs(title = "BMI by Diabetes Class", x = "Diabetes_012", y = "BMI") +
+  theme_minimal()
+
+ggsave(file.path(OUT_DIR, "eda_bmi_by_class.png"), p_bmi_box, width = 7, height = 4, dpi = 150)
+
+# Correlation (numeric only)
+# Compute correlation matrix for numeric features
+num_df <- df |> select(where(is.numeric))
+corr_mat <- cor(num_df, use = "pairwise.complete.obs")
+
+# Save correlation heatmap
+png(file.path(OUT_DIR, "eda_corrplot.png"), width = 1000, height = 800, res = 130)
+corrplot(corr_mat, method = "color", tl.cex = 0.7)
+dev.off()
+
+# Pairwise 
+# Sample subset for pairwise scatterplot visualization
+set.seed(123)
+df_small <- df |> slice_sample(n = min(3000, nrow(df)))
+
+p_pairs <- GGally::ggpairs(df_small |> select(bmi, age, phys_hlth, ment_hlth, diabetes_012))
+ggsave(file.path(OUT_DIR, "eda_pairs.png"), p_pairs, width = 8, height = 8, dpi = 120)
+
+# ---- 4. Preprocessing ----
+# Convert binary/categorical predictors to factors
+# Convert outcome to factor for classification
+# Engineer new age_group feature for better interpretability
+
+df_pre <- df |>
+  mutate(across(
+    c(high_bp, high_chol, smoker, stroke, heart_diseaseor_attack,
+      phys_activity, fruits, veggies, hvy_alcohol_consump,
+      diff_walk, no_docbc_cost, sex, chol_check, any_healthcare),
+    as.factor
+  )) |>
+  mutate(diabetes_012 = as.factor(diabetes_012)) |>
+  mutate(age_group = case_when(
+    age == 1 ~ "18-24",
+    age == 2 ~ "25-29",
+    age == 3 ~ "30-34",
+    age == 4 ~ "35-39",
+    age == 5 ~ "40-44",
+    age == 6 ~ "45-49",
+    age == 7 ~ "50-54",
+    age == 8 ~ "55-59",
+    age == 9 ~ "60-64",
+    age == 10 ~ "65-69",
+    age == 11 ~ "70-74",
+    age == 12 ~ "75-79",
+    age == 13 ~ "80+"
+  )) |>
+  mutate(age_group = factor(age_group, ordered = TRUE))
+
+# ---- 5. Train/Test Split ----
+# Stratified split (80% train, 20% test) preserving class proportions
+set.seed(123)
+split_idx <- caret::createDataPartition(df_pre$diabetes_012, p = 0.8, list = FALSE)
+
+train <- df_pre[split_idx, ]
+test  <- df_pre[-split_idx, ]
+
+# ---- 6. Recipes ----
+# Recipe defines preprocessing pipeline for modeling:
+#  - Remove zero variance features
+#  - One-hot encode categorical variables
+#  - Standardize numeric features
+#  - Apply SMOTE to balance classes in training data
+
+base_rec <- recipe(diabetes_012 ~ ., data = train) |>
+  step_zv(all_predictors()) |>
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_smote(diabetes_012)
+
+# Helper recipe without SMOTE for determining predictor count
+# used for mtry tuning and SHAP feature transformation
+rec_no_smote <- recipe(diabetes_012 ~ ., data = train) |>
+  step_zv(all_predictors()) |>
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors())
+
+prep_no_smote <- prep(rec_no_smote)
+
+# Extract processed training matrix
+train_mat <- juice(prep_no_smote) |> select(-diabetes_012)
+
+# ---- 7. Resampling & Metrics ----
+# Use 3-fold cross-validation with stratification on diabetes class
+set.seed(123)
+cv_folds <- vfold_cv(train, v = 3, strata = diabetes_012)
+
+# Custom macro-weighted ROC AUC metric for multiclass evaluation
+roc_auc_macro <- yardstick::metric_tweak(
+  .name = "roc_auc_macro",
+  .fn = roc_auc,
+  estimator = "macro_weighted"
+)
+
+# Macro-averaged F1 score across classes
+f_meas_macro <- yardstick::metric_tweak(
+  .name = "f_meas_macro",
+  .fn = f_meas,
+  estimator = "macro"
+)
+
+# Combined metric set used during tuning
+metrics_set <- metric_set(accuracy, bal_accuracy, kap, roc_auc_macro, mn_log_loss, f_meas_macro)
+
+# ---- 8. Model Specifications ----
+# Define tunable machine learning models
+
+# Multinomial logistic regression with elastic-net regularization
+log_spec <- multinom_reg(
+  penalty = tune(),
+  mixture = tune()
+) |>
+  set_engine("glmnet") |>
+  set_mode("classification")
+
+# XGBoost gradient boosting tree model
+# Several hyperparameters will be tuned during training
+xgb_spec <- boost_tree(
+  trees = tune(),
+  learn_rate = tune(),
+  tree_depth = tune(),
+  min_n = tune(),
+  loss_reduction = tune(),
+  sample_size = 0.8,
+  mtry = tune()
+) |>
+  set_engine("xgboost") |>
+  set_mode("classification")
+
+# ---- 9. Workflows ----
+# Workflows combine preprocessing recipe + model specification
+wf_log <- workflow() |> add_model(log_spec) |> add_recipe(base_rec)
+wf_xgb <- workflow() |> add_model(xgb_spec) |> add_recipe(base_rec)
+
+# ---- 10. Parameter Grids (finalize mtry with predictor count) ----
+# Define hyperparameter search space and generate tuning grids
+
+# Logistic regression parameters
+param_log <- parameters(
+  penalty(),
+  mixture()
+)
+
+# Latin hypercube sampling for efficient parameter search
+grid_log <- grid_latin_hypercube(
+  param_log,
+  size = 20
+)
+
+# XGBoost parameters
+param_xgb <- parameters(
+  trees(range = c(500, 1000)),
+  learn_rate(range = c(-4, -1)),
+  tree_depth(range = c(3, 8)),
+  min_n(range = c(2, 10)),
+  loss_reduction(range = c(0, 5)),
+  finalize(mtry(), train_mat)
+)
+
+# Parameter grid for XGBoost
+grid_xgb <- grid_latin_hypercube(param_xgb, size = 20)
+
+# ---- 11. Tuning (with progress) ----
+# Perform hyperparameter tuning using cross-validation
+ctrl <- control_grid(save_pred = TRUE, save_workflow = TRUE, verbose = TRUE)
+
+set.seed(123)
+tuned_log <- tune_grid(
+  wf_log, resamples = cv_folds, grid = grid_log,
+  metrics = metrics_set, control = ctrl
+)
+
+# Save tuning results
+saveRDS(tuned_log, "outputs/tuned_log.rds")
+tuned_log <- readRDS("outputs/tuned_log.rds")
+
+set.seed(123)
+tuned_xgb <- tune_grid(
+  wf_xgb, resamples = cv_folds, grid = grid_xgb,
+  metrics = metrics_set, control = ctrl
+)
+
+saveRDS(tuned_xgb, "outputs/tuned_xgb.rds")
+tuned_xgb <- readRDS("outputs/tuned_xgb.rds")
+
+# ---- 12. Select Best by Macro-Weighted ROC AUC & Finalize ----
+# Choose best hyperparameters based on ROC AUC
+
+best_log <- select_best(tuned_log, metric = "roc_auc_macro")
+best_xgb <- select_best(tuned_xgb, metric = "roc_auc_macro")
+
+# Finalize workflows with best parameters
+final_log <- finalize_workflow(wf_log, best_log)
+final_xgb <- finalize_workflow(wf_xgb, best_xgb)
+
+# Fit final models on full training dataset
+fit_log_final <- fit(final_log, data = train)
+fit_xgb_final <- fit(final_xgb, data = train)
+
+# ---- 13. Evaluation Helpers ----
+# Function to evaluate model predictions on test data
+# Computes metrics and confusion matrix
+
+eval_model <- function(fit, test_data) {
+  preds <- predict(fit, test_data, type = "prob") |>
+    bind_cols(predict(fit, test_data, type = "class", opts = list(s_disp = "full"))) |>
+    bind_cols(test_data |> select(diabetes_012))
+  
+  model_metrics <- metric_set(accuracy, bal_accuracy, kap, roc_auc_macro, mn_log_loss, f_meas_macro)(
+    preds,
+    truth = diabetes_012,
+    estimate = .pred_class,
+    .pred_0, .pred_1, .pred_2
+  ) |> arrange(.metric)
+  
+  cm <- yardstick::conf_mat(preds, truth = diabetes_012, estimate = .pred_class)
+  
+  list(preds = preds, metrics = model_metrics, conf_mat = cm)
+}
+
+# Evaluate both models
+res_log <- eval_model(fit_log_final, test)
+res_xgb <- eval_model(fit_xgb_final, test)
+
+# ---- 14. Leaderboard ----
+# Combine metrics from both models for comparison
+leaderboard <- bind_rows(
+  res_log$metrics |> mutate(model = "Multinomial (glmnet)"),
+  res_xgb$metrics |> mutate(model = "XGBoost")
+) |> select(model, .metric, .estimate)
+
+# Rank models by ROC AUC
+leaderboard_auc <- leaderboard |> filter(.metric == "roc_auc") |> arrange(desc(.estimate))
+print(leaderboard_auc)
+
+# Save leaderboard
+write_csv(leaderboard, file.path(OUT_DIR, "leaderboard_metrics.csv"))
+
+# ---- 15. Save Confusion Matrices as Images ----
+# Plot confusion matrix heatmaps
+
+plot_cm <- function(cm_obj, title) {
+  autoplot(cm_obj, type = "heatmap") +
+    scale_fill_gradient(low = "white", high = "#4E79A7") +
+    labs(title = title, x = "Predicted", y = "Actual") +
+    theme_minimal()
+}
+
+cm_log_plot <- plot_cm(res_log$conf_mat, "Confusion Matrix — Multinomial (glmnet)")
+cm_xgb_plot <- plot_cm(res_xgb$conf_mat, "Confusion Matrix — XGBoost")
+
+ggsave(file.path(OUT_DIR, "cm_multinom_glmnet.png"), cm_log_plot, width = 6.5, height = 5, dpi = 150)
+
+print(cm_xgb_plot)
+
+ggsave(file.path(OUT_DIR, "cm_xgb.png"), cm_xgb_plot, width = 6.5, height = 5, dpi = 150)
+
+# ---- 16. SHAP Importance for XGBoost (Test Set) ----
+# SHAP values explain how each feature contributes to predictions
+
+rec_fitted <- workflows::extract_recipe(fit_xgb_final, estimated = TRUE)
+x_test_processed <- bake(rec_fitted, new_data = test)
+
+if ("diabetes_012" %in% names(x_test_processed)) {
+  x_test_mat <- x_test_processed |> select(-diabetes_012)
+} else {
+  x_test_mat <- x_test_processed
+}
+
+# Extract native XGBoost model engine
+xgb_engine <- parsnip::extract_fit_engine(fit_xgb_final)
+
+# Compute SHAP contributions for each feature
+shap_contrib <- predict(xgb_engine, newdata = as.matrix(x_test_mat), predcontrib = TRUE)
+shap_df <- as_tibble(shap_contrib)
+
+saveRDS(shap_contrib, "outputs/shap_contrib.rds")
+shap_contrib <- readRDS("outputs/shap_contrib.rds")
+
+# Remove bias term
+if ("BIAS" %in% names(shap_df)) {
+  shap_df <- shap_df |> select(-BIAS)
+}
+
+# Compute average absolute SHAP value per feature
+mean_abs_shap <- shap_df |>
+  summarise(across(everything(), ~ mean(abs(.), na.rm = TRUE))) |>
+  pivot_longer(everything(), names_to = "feature", values_to = "mean_abs_shap") |>
+  arrange(desc(mean_abs_shap))
+
+write_csv(mean_abs_shap, file.path(OUT_DIR, "xgb_shap_importance.csv"))
+
+# Plot top 20 most important features
+top_n <- 20
+p_shap <- mean_abs_shap |>
+  slice_head(n = top_n) |>
+  mutate(feature = fct_reorder(feature, mean_abs_shap)) |>
+  ggplot(aes(x = feature, y = mean_abs_shap)) +
+  geom_col(fill = "#59A14F") +
+  coord_flip() +
+  labs(title = paste("XGBoost SHAP Feature Importance (Top", top_n, ")"),
+       x = "Feature", y = "Mean |SHAP| (test)") +
+  theme_minimal()
+
+ggsave(file.path(OUT_DIR, "xgb_shap_importance_top20.png"), p_shap, width = 7.5, height = 6.5, dpi = 150)
+
+# ---- 17. Save Key R Objects (RDS) for Report ----
+# Save important objects for later use in reports or reproducibility
+saveRDS(leaderboard,      file.path(OUT_DIR, "leaderboard_metrics.rds"))
+saveRDS(best_log,         file.path(OUT_DIR, "best_params_log.rds"))
+saveRDS(best_xgb,         file.path(OUT_DIR, "best_params_xgb.rds"))
+saveRDS(res_log$metrics,  file.path(OUT_DIR, "metrics_log.rds"))
+saveRDS(res_xgb$metrics,  file.path(OUT_DIR, "metrics_xgb.rds"))
+saveRDS(res_log$conf_mat, file.path(OUT_DIR, "cm_log.rds"))
+saveRDS(res_xgb$conf_mat, file.path(OUT_DIR, "cm_xgb.rds"))
+
+# ---- 18. Create and Render R Markdown Report ----
+# Generate a final HTML report summarizing the analysis
+rmd_path <- file.path(OUT_DIR, "diabetes_report.Rmd")
+rmd_content <- '---
